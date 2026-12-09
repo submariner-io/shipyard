@@ -23,6 +23,24 @@ set -e
 [[ ! -f "$FIXTURE/git-error-once" ]] || { rm "$FIXTURE/git-error-once"; exit 22; }
 cat "$FIXTURE/tags"
 EOF
+cat > "$fixture/bin/kubectl" <<'EOF'
+#!/usr/bin/env bash
+[[ ! -f "$FIXTURE/kube-error" ]] || exit 1
+if [[ " $* " == *' rollout status '* ]]; then
+    [[ ! -f "$FIXTURE/rollout-error" ]] || exit 1
+    [[ ! -f "$FIXTURE/change-after-rollout" ]] || touch "$FIXTURE/wrong-final-image"
+    exit 0
+fi
+printf '%s\n' "$*" > "$FIXTURE/kubectl-args"
+if [[ " $* " == *' get submariners,servicediscoveries '* ]]; then
+    cat "$FIXTURE/installed.json"
+elif [[ -f "$FIXTURE/pending-image" || -f "$FIXTURE/wrong-final-image" ]]; then
+    rm -f "$FIXTURE/pending-image"
+    jq '.items[0].spec.template.spec.containers[0].image |= sub(":0.22.2$"; ":0.24.2")' "$FIXTURE/components.json"
+else
+    cat "$FIXTURE/components.json"
+fi
+EOF
 chmod +x "$fixture/bin/"*
 
 expect_baseline() {
@@ -83,5 +101,57 @@ make --no-print-directory --file "$repo/Makefile.inc" SHIPYARD_DIR="$repo" SCRIP
 grep -qx 'SUBCTL_VERSION=v0.22.2' "$fixture/baseline-make-args"
 grep -qx 'RELEASED_SUBCTL=true' "$fixture/baseline-make-args"
 grep -qx 'SUBCTL_IMAGE_VERSION=' "$fixture/baseline-make-args"
+
+# Assert image tags rather than embedded binary versions, and ignore test helpers.
+echo '{"items":[{"kind":"Submariner","spec":{}}]}' > "$fixture/installed.json"
+cat > "$fixture/components.json" <<'EOF'
+{"items":[
+  {"kind":"Deployment","metadata":{"name":"submariner-operator"},"spec":{"template":{"spec":{"containers":[{"image":"quay.io/submariner/submariner-operator:0.22.2"}]}}}},
+  {"kind":"DaemonSet","metadata":{"name":"submariner-routeagent"},"spec":{"template":{"spec":{"containers":[{"image":"quay.io/submariner/submariner-route-agent:0.22.2"}]}}}},
+  {"kind":"DaemonSet","metadata":{"name":"submariner-gateway"},"spec":{"template":{"spec":{"containers":[{"image":"quay.io/submariner/submariner-gateway:0.22.2"}]}}}},
+  {"kind":"Deployment","metadata":{"name":"netshoot"},"spec":{"template":{"spec":{"containers":[{"image":"netshoot:latest"}]}}}}
+]}
+EOF
+cp "$fixture/components.json" "$fixture/healthy-components.json"
+"$scripts/check-deployed-version.sh" v0.22.2 cluster2
+[[ $(cat "$fixture/kubectl-args") == '--context cluster2 get deployments,daemonsets --namespace submariner-operator --output json' ]]
+touch "$fixture/pending-image"
+VERSION_CHECK_TIMEOUT=2 VERSION_CHECK_INTERVAL=0 "$scripts/check-deployed-version.sh" 0.22.2
+[[ ! -f "$fixture/pending-image" ]]
+touch "$fixture/change-after-rollout"
+expect_failure "$scripts/check-deployed-version.sh" 0.22.2
+rm "$fixture/change-after-rollout" "$fixture/wrong-final-image"
+
+# A partial list during reconciliation must not pass, even if all visible tags match.
+jq 'del(.items[1])' "$fixture/healthy-components.json" > "$fixture/components.json"
+expect_failure "$scripts/check-deployed-version.sh" 0.22.2
+cp "$fixture/healthy-components.json" "$fixture/components.json"
+echo '{"items":[{"kind":"Submariner","spec":{"globalCIDR":"242.0.0.0/24"}}]}' > "$fixture/installed.json"
+expect_failure "$scripts/check-deployed-version.sh" 0.22.2
+echo '{"items":[{"kind":"ServiceDiscovery","spec":{}}]}' > "$fixture/installed.json"
+expect_failure "$scripts/check-deployed-version.sh" 0.22.2
+# Service discovery alone legitimately has no gateway or route-agent.
+jq '.items |= map(select(.metadata.name == "submariner-operator")) |
+    .items += ["submariner-lighthouse-agent", "submariner-lighthouse-coredns"] | .items |= map(
+        if type == "string" then {kind:"Deployment",metadata:{name:.},
+            spec:{template:{spec:{containers:[{image:"quay.io/submariner/lighthouse:0.22.2"}]}}}} else . end)' \
+    "$fixture/healthy-components.json" > "$fixture/components.json"
+"$scripts/check-deployed-version.sh" 0.22.2
+echo '{"items":[]}' > "$fixture/installed.json"
+expect_failure "$scripts/check-deployed-version.sh" 0.22.2
+echo '{"items":[{"kind":"Submariner","spec":{}}]}' > "$fixture/installed.json"
+cp "$fixture/healthy-components.json" "$fixture/components.json"
+touch "$fixture/rollout-error"
+expect_failure "$scripts/check-deployed-version.sh" 0.22.2
+rm "$fixture/rollout-error"
+expect_failure "$scripts/check-deployed-version.sh" 0.24.2
+jq '.items[1].spec.template.spec.containers[0].image = "quay.io/submariner/submariner-route-agent:0.24.2"' \
+    "$fixture/components.json" > "$fixture/updated.json"
+mv "$fixture/updated.json" "$fixture/components.json"
+expect_failure "$scripts/check-deployed-version.sh" 0.22.2
+echo '{"items":[]}' > "$fixture/components.json"
+expect_failure "$scripts/check-deployed-version.sh" 0.22.2
+touch "$fixture/kube-error"
+expect_failure "$scripts/check-deployed-version.sh" 0.22.2
 
 echo 'Upgrade baseline regression tests passed'
